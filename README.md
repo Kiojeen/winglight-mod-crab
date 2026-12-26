@@ -14,7 +14,7 @@ cargo test
 ANDROID_NDK_HOME=/path/to/ndk sh build.sh   # makes target/crab.skymod
 ```
 
-`sdk` is a copy of the Winglight SDK (from 8974852), so nothing else is needed. To use a newer one, replace the folder.
+`sdk` is a copy of the Winglight SDK (from b919f82), so nothing else is needed. To use a newer one, replace the folder.
 `sdk/making-mods.md` explains how mods are made.
 
 ## Release

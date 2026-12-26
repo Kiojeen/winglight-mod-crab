@@ -74,6 +74,10 @@ pub struct Host {
     pub tabs: unsafe extern "C" fn(*mut i32, *const *const c_char, i32) -> bool,
     pub toggle: unsafe extern "C" fn(*const c_char, *const c_char, *mut bool) -> bool,
     pub edited: unsafe extern "C" fn() -> bool,
+
+    /// These two came together. Only there if `struct_size` says so.
+    pub set_disabled: unsafe extern "C" fn(bool),
+    pub text_colored: unsafe extern "C" fn(*const c_char, u32),
 }
 
 #[repr(C)]

@@ -3,7 +3,9 @@
 
     pack.py <folder with mod.json> <built library> [-o file.skymod]
 
-The package holds mod.json, the library, and the assets folder if there is one.
+The package holds mod.json, the library, and the assets folder if there is one,
+without the .svg files in it: the app and the game show PNG, JPEG and WebP, so an
+SVG is only what a picture was made from.
 """
 
 import argparse
@@ -40,7 +42,11 @@ def main() -> None:
     manifest = json.loads((arguments.folder / "mod.json").read_text(encoding="utf-8"))
     check(manifest, arguments.library)
     assets = sorted(path for path in (arguments.folder / "assets").rglob("*") if path.is_file())
+    sources = [path for path in assets if path.suffix.lower() == ".svg"]
+    assets = [path for path in assets if path not in sources]
     icon = manifest.get("icon")
+    if icon and icon.lower().endswith(".svg"):
+        sys.exit(f"mod.json: {icon} has to be a PNG, JPEG or WebP picture")
     if icon and arguments.folder / icon not in assets:
         sys.exit(f"mod.json: {icon} is not in assets")
 
@@ -51,6 +57,8 @@ def main() -> None:
         for path in assets:
             package.write(path, path.relative_to(arguments.folder).as_posix())
     print(output)
+    for path in sources:
+        print(f"left out {path.relative_to(arguments.folder)}")
 
 
 if __name__ == "__main__":

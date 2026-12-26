@@ -6,7 +6,9 @@ use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
+use std::time::Duration;
 
+use crate::lua::Question;
 use crate::raw;
 
 /// Why something did not work, in words the user can read.
@@ -96,18 +98,19 @@ impl Context {
         unsafe { text_from((self.host.game_version)(self.myself)) }
     }
 
-    /// Writes a line to the log, which the user can read in the game.
-    pub fn info(self, message: &str) {
+    /// Writes a line to the log, which the user can read in the game. For one with values in it, use
+    /// `context.info(format!("{clicks} clicks"))`.
+    pub fn info(self, message: impl fmt::Display) {
         self.log(raw::LOG_INFO, message);
     }
 
     /// Writes a warning to the log.
-    pub fn warning(self, message: &str) {
+    pub fn warning(self, message: impl fmt::Display) {
         self.log(raw::LOG_WARNING, message);
     }
 
     /// Writes an error to the log.
-    pub fn error(self, message: &str) {
+    pub fn error(self, message: impl fmt::Display) {
         self.log(raw::LOG_ERROR, message);
     }
 
@@ -118,9 +121,9 @@ impl Context {
         unsafe { (self.host.fail)(self.myself, c_text(reason).as_ptr()) }
     }
 
-    fn log(self, level: i32, message: &str) {
+    fn log(self, level: i32, message: impl fmt::Display) {
         // SAFETY: `myself` is valid and the text lives through the call.
-        unsafe { (self.host.log)(self.myself, level, c_text(message).as_ptr()) }
+        unsafe { (self.host.log)(self.myself, level, c_text(&message.to_string()).as_ptr()) }
     }
 
     /// Presses and releases a button. Codes are Android key codes, such as 96 for gamepad A.
@@ -151,8 +154,8 @@ impl Context {
     /// ```no_run
     /// # fn ask(context: skymod::Context) {
     /// context.run_lua("_VERSION", move |answer| match answer {
-    ///     Ok(text) => context.info(&format!("the game has {text}")),
-    ///     Err(error) => context.warning(&error.to_string()),
+    ///     Ok(text) => context.info(format!("the game has {text}")),
+    ///     Err(error) => context.warning(error),
     /// });
     /// # }
     /// ```
@@ -163,6 +166,28 @@ impl Context {
         let call = Box::into_raw(Box::new(LuaCall { context: self, done: Box::new(done) }));
         // SAFETY: the loader has this function, copies the script, and hands `call` to `lua_done` at most once.
         unsafe { (self.host.run_lua)(self.myself, c_text(script).as_ptr(), Some(lua_done), call.cast()) }
+    }
+
+    /// The same, for an answer you wait for in [`draw`](crate::Mod::draw). Without one after `timeout` the question
+    /// ends with an error.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # struct MyMod { context: skymod::Context, question: Option<skymod::Question>, place: String }
+    /// # impl MyMod { fn draw(&mut self, ui: &skymod::Ui) {
+    /// if ui.button("Where am I?") {
+    ///     self.question = Some(self.context.ask_lua("sky.level()", Duration::from_secs(10)));
+    /// }
+    /// if let Some(answer) = self.question.as_mut().and_then(|question| question.poll()) {
+    ///     self.place = answer.unwrap_or_else(|error| error.message);
+    /// }
+    /// # } }
+    /// ```
+    pub fn ask_lua(self, script: &str, timeout: Duration) -> Question {
+        let (question, answers) = Question::new(timeout);
+        // Fails only if nobody waits any more.
+        self.run_lua(script, move |answer| drop(answers.send(answer)));
+        question
     }
 }
 

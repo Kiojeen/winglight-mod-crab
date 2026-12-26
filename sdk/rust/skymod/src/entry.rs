@@ -170,7 +170,7 @@ pub(crate) mod tests {
             self.0 += 1;
             let frame = self.0;
             ui.window("w", || {
-                ui.text(&format!("frame {frame}"));
+                ui.text(format!("frame {frame}"));
                 assert!(frame < 2, "second frame");
             });
         }
@@ -248,6 +248,46 @@ pub(crate) mod tests {
             }))
         };
         assert!(new.orb(None) && !new.orb(Some(std::path::Path::new("a.png"))));
+    }
+
+    #[test]
+    fn disabled_parts_can_be_inside_of_each_other() {
+        unsafe extern "C" fn set_disabled(disabled: bool) {
+            hear(if disabled { c"off" } else { c"on" }.as_ptr());
+        }
+        // SAFETY: the test host has no frames.
+        let new = unsafe {
+            Ui::new(host_with(|host| {
+                host.struct_size = u32::try_from(size_of::<raw::Host>()).unwrap();
+                host.set_disabled = set_disabled;
+            }))
+        };
+        new.disabled(true, || new.disabled(false, || new.text("still")));
+        assert_eq!(heard(), ["off", "off", "still", "off", "on"]);
+        // The loader makes everything usable again around a window.
+        new.disabled(true, || new.window("w", || new.text("in")));
+        assert_eq!(heard(), ["off", "off", "in", "window closed", "off", "on"]);
+        // SAFETY: as above.
+        let old = unsafe { Ui::new(host()) };
+        old.disabled(true, || old.text_colored(0xFF_0000, "red"));
+        assert_eq!(heard(), ["red"]);
+    }
+
+    #[test]
+    fn options_are_chosen_by_value() {
+        unsafe extern "C" fn next(_: *const c_char, index: *mut i32, _: *const *const c_char, count: i32) -> bool {
+            // SAFETY: the crate passes a value of its own.
+            let index = unsafe { &mut *index };
+            let last = *index + 1 == count;
+            *index += i32::from(!last);
+            !last
+        }
+        // SAFETY: the test host has no frames.
+        let ui = unsafe { Ui::new(host_with(|host| host.choice = next)) };
+        let options = [("a", "First"), ("b", "Second")];
+        let mut value = "neither";
+        let seen = [(); 3].map(|()| (ui.choose("Letter", &mut value, &options), value));
+        assert_eq!(seen, [(true, "a"), (true, "b"), (false, "b")]);
     }
 
     #[test]

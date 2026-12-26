@@ -9,16 +9,30 @@
 #ifndef SKYMOD_SKYMOD_HPP
 #define SKYMOD_SKYMOD_HPP
 
+#include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <format>
+#include <fstream>
 #include <functional>
+#include <initializer_list>
+#include <locale>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "skymod/skymod.h"
 
@@ -37,9 +51,92 @@ struct target {
     const char* library{nullptr};
 };
 
+// What went wrong in a script, taken apart.
+struct lua_problem {
+    std::string message;      // without the place, such as "attempt to call a nil value"
+    std::optional<int> line;  // of the script, if it happened there
+    std::string printed;      // before it went wrong
+    std::string trace;        // which function called which
+
+    explicit lua_problem(std::string_view text) {
+        constexpr std::string_view traceback{"\nstack traceback:\n"};
+        if (const auto at = text.rfind(traceback); at != text.npos) {
+            trace = text.substr(at + traceback.size());
+            text = text.substr(0, at);
+        }
+        // Lua puts the place in front of the message, which can have several lines.
+        std::size_t start = text.rfind('\n') + 1;
+        for (std::size_t at = start;; at = text.rfind('\n', at - 2) + 1) {
+            if (const auto place = place_in(text.substr(at))) {
+                line = place->first;
+                printed = text.substr(0, at);
+                message = text.substr(at + place->second);
+                break;
+            }
+            if (at < 2) {
+                printed = text.substr(0, start);
+                message = text.substr(start);
+                break;
+            }
+        }
+        if (printed.ends_with('\n')) printed.pop_back();
+    }
+
+private:
+    // The line and the length of "script:12: ".
+    [[nodiscard]] static std::optional<std::pair<int, std::size_t>> place_in(std::string_view text) {
+        constexpr std::string_view name{"script:"};
+        if (!text.starts_with(name)) return std::nullopt;
+        int number = 0;
+        const auto [end, problem] = std::from_chars(text.data() + name.size(), text.data() + text.size(), number);
+        const auto length = static_cast<std::size_t>(end - text.data());
+        if (problem != std::errc{} || !text.substr(length).starts_with(": ")) return std::nullopt;
+        return std::pair{number, length + 2};
+    }
+};
+
 struct lua_answer {
     bool ok;
     std::string text;  // what the script printed and returned, or what went wrong
+    bool late{false};  // from lua_question: there was none in time, and the script may still run
+
+    // Only if it is not `ok`.
+    [[nodiscard]] lua_problem problem() const { return lua_problem{text}; }
+};
+
+// A script that was sent to the game, and the answer once there is one. Made by
+// context::ask_lua. Look at it in every draw.
+class lua_question {
+public:
+    // Once: the answer, or one that is `late` if there was none in time.
+    [[nodiscard]] std::optional<lua_answer> poll() {
+        if (!waiting_) return std::nullopt;
+        std::optional<lua_answer> answer;
+        {
+            const std::scoped_lock lock(shared_->mutex);
+            answer = std::exchange(shared_->answer, std::nullopt);
+        }
+        if (!answer && std::chrono::floor<std::chrono::milliseconds>(clock::now() - asked_) >= timeout_) {
+            answer = {.ok = false, .text = "the game did not answer in time", .late = true};
+        }
+        waiting_ = !answer;
+        return answer;
+    }
+    [[nodiscard]] bool waiting() const noexcept { return waiting_; }
+
+private:
+    friend class context;
+    using clock = std::chrono::steady_clock;
+    struct state {
+        std::mutex mutex;
+        std::optional<lua_answer> answer;
+    };
+    explicit lua_question(std::chrono::milliseconds timeout) : timeout_(timeout) {}
+
+    std::shared_ptr<state> shared_ = std::make_shared<state>();
+    clock::time_point asked_ = clock::now();
+    std::chrono::milliseconds timeout_;
+    bool waiting_{true};
 };
 
 // The loader, as seen by one mod. Cheap to copy. Call find, check and patch, and
@@ -54,6 +151,15 @@ public:
 
     void info(const std::string& message) const { host_->log(self_, SKYMOD_LOG_INFO, message.c_str()); }
     void warning(const std::string& message) const { host_->log(self_, SKYMOD_LOG_WARNING, message.c_str()); }
+    // The same with values in it: info("{} clicks", clicks).
+    template <typename First, typename... Rest>
+    void info(std::format_string<First, Rest...> format, First&& first, Rest&&... rest) const {
+        info(std::format(format, std::forward<First>(first), std::forward<Rest>(rest)...));
+    }
+    template <typename First, typename... Rest>
+    void warning(std::format_string<First, Rest...> format, First&& first, Rest&&... rest) const {
+        warning(std::format(format, std::forward<First>(first), std::forward<Rest>(rest)...));
+    }
 
     [[nodiscard]] void* find(const target& wanted) const {
         const skymod_target raw{.struct_size = sizeof(skymod_target),
@@ -99,6 +205,18 @@ public:
         host_->run_lua(self_, script.c_str(), finished, new call{*this, std::move(done)});
     }
 
+    // The same, for an answer you wait for in draw():
+    //     if (ui.button("Where am I?")) question_ = loader_.ask_lua("sky.level()");
+    //     if (question_) if (const auto answer = question_->poll()) place_ = answer->text;
+    [[nodiscard]] lua_question ask_lua(const std::string& script, std::chrono::milliseconds timeout = std::chrono::seconds{10}) const {
+        lua_question question{timeout};
+        run_lua(script, [shared = question.shared_](const lua_answer& answer) {
+            const std::scoped_lock lock(shared->mutex);
+            shared->answer = answer;
+        });
+        return question;
+    }
+
     void check(skymod_status status) const {
         if (status != SKYMOD_OK) throw error(host_->last_error(self_));
     }
@@ -131,7 +249,122 @@ private:
     function original_{nullptr};
 };
 
+// What a mod remembers, as lines of `name = value` in a file:
+//     skymod::settings settings{loader.data_folder() / "settings.txt"};
+//     bool rain = settings.get("rain", false);
+//     settings.set("rain", rain);  settings.save();
+class settings {
+public:
+    // Without a file there is nothing in it yet. Throws if there is one that cannot be read.
+    explicit settings(std::filesystem::path file) : file_(std::move(file)) {
+        std::error_code problem;
+        if (!std::filesystem::exists(file_, problem) && !problem) return;
+        std::ifstream input(file_);
+        if (!input) throw error("the settings could not be read");
+        for (std::string line; std::getline(input, line);) {
+            const auto middle = line.find('=');
+            if (middle == line.npos) continue;
+            std::string_view value{line};
+            value.remove_prefix(middle + 1);
+            if (value.starts_with(' ')) value.remove_prefix(1);
+            if (value.ends_with('\r')) value.remove_suffix(1);
+            values_.insert_or_assign(std::string{trimmed(std::string_view{line}.substr(0, middle))}, readable(value));
+        }
+        if (input.bad()) throw error("the settings could not be read");
+    }
+
+    // The value kept under a name, or `otherwise` if there is none that fits its type.
+    template <typename T>
+    [[nodiscard]] T get(std::string_view name, T otherwise) const {
+        const auto found = values_.find(name);
+        if (found == values_.end()) return otherwise;
+        const std::string& text = found->second;
+        if constexpr (std::is_same_v<T, bool>) {
+            return text == "true" ? true : text == "false" ? false : otherwise;
+        } else if constexpr (std::is_enum_v<T>) {
+            return static_cast<T>(get(name, static_cast<std::underlying_type_t<T>>(otherwise)));
+        } else if constexpr (std::is_integral_v<T>) {
+            T number{};
+            const auto [end, problem] = std::from_chars(text.data(), text.data() + text.size(), number);
+            return problem == std::errc{} && end == text.data() + text.size() ? number : otherwise;
+        } else if constexpr (std::is_floating_point_v<T>) {
+            std::istringstream input(text);
+            input.imbue(std::locale::classic());
+            T number{};
+            return input >> number && input.peek() == std::char_traits<char>::eof() ? number : otherwise;
+        } else {
+            return T{text};
+        }
+    }
+    [[nodiscard]] std::string get(std::string_view name, const char* otherwise) const { return get(name, std::string{otherwise}); }
+
+    // A name has no `=` and no line break in it.
+    template <typename T>
+    void set(std::string_view name, const T& value) {
+        std::string text;
+        // The plus makes a number of what would be written as a letter.
+        if constexpr (std::is_enum_v<T>) text = std::format("{}", +static_cast<std::underlying_type_t<T>>(value));
+        else if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) text = std::format("{}", +value);
+        else text = std::format("{}", value);
+        const auto [kept, added] = values_.try_emplace(std::string{name});
+        changed_ |= added || kept->second != text;
+        kept->second = std::move(text);
+    }
+
+    // Writes them if something changed. A crash cannot leave half a file. Throws if it does not work.
+    void save() {
+        if (!changed_) return;
+        std::filesystem::path fresh{file_};
+        fresh += ".new";
+        std::ofstream output(fresh);
+        for (const auto& [name, value] : values_) output << name << " = " << writable(value) << '\n';
+        output.close();
+        std::error_code problem;
+        if (output) std::filesystem::rename(fresh, file_, problem);
+        if (!output || problem) throw error("the settings could not be saved");
+        changed_ = false;
+    }
+
+private:
+    [[nodiscard]] static std::string_view trimmed(std::string_view text) {
+        const auto first = text.find_first_not_of(" \t");
+        if (first == text.npos) return {};
+        return text.substr(first, text.find_last_not_of(" \t") - first + 1);
+    }
+    // A line break in a value would end it.
+    [[nodiscard]] static std::string writable(std::string_view value) {
+        std::string text;
+        for (const char each : value) {
+            if (each == '\\') text += "\\\\";
+            else if (each == '\n') text += "\\n";
+            else if (each == '\r') text += "\\r";
+            else text += each;
+        }
+        return text;
+    }
+    [[nodiscard]] static std::string readable(std::string_view text) {
+        std::string value;
+        for (std::size_t at = 0; at < text.size(); ++at) {
+            const char next = text[at] == '\\' && at + 1 < text.size() ? text[at + 1] : '\0';
+            if (next != '\\' && next != 'n' && next != 'r') {
+                value += text[at];
+                continue;
+            }
+            value += next == 'n' ? '\n' : next == 'r' ? '\r' : '\\';
+            ++at;
+        }
+        return value;
+    }
+
+    std::filesystem::path file_;
+    std::map<std::string, std::string, std::less<>> values_;
+    bool changed_{false};
+};
+
 // Draws in the game. Only valid inside draw().
+//
+// Join controls with `|` and not `||`, which leaves out the rest of them in the
+// frame in which the first one changes.
 class ui {
 public:
     explicit ui(const skymod_host* host) noexcept : host_(host) {}
@@ -139,11 +372,29 @@ public:
     // Runs `content` if the window is open far enough to show anything.
     template <typename Content>
     void window(const char* title, Content&& content) const {
-        const closer close{host_};
-        if (host_->window_begin(title)) std::forward<Content>(content)();
+        const closer close{*this};
+        const bool visible = host_->window_begin(title);
+        stay_disabled();
+        if (visible) std::forward<Content>(content)();
     }
 
     void text(const std::string& value) const { host_->text(value.c_str()); }
+    template <typename First, typename... Rest>
+    void text(std::format_string<First, Rest...> format, First&& first, Rest&&... rest) const {
+        text(std::format(format, std::forward<First>(first), std::forward<Rest>(rest)...));
+    }
+    // 0xRRGGBB. An older loader shows it in the usual colour.
+    void text_colored(std::uint32_t color, const std::string& value) const {
+        if (SKYMOD_HAS(host_, text_colored)) host_->text_colored(value.c_str(), color);
+        else text(value);
+    }
+    // Greys out what `content` draws, if `when`. An older loader lets it be used all the same.
+    template <typename Content>
+    void disabled(bool when, Content&& content) const {
+        const switcher back{*this, disabled_};
+        set_disabled(disabled_ || when);
+        std::forward<Content>(content)();
+    }
     void separator() const { host_->separator(); }
     void same_line() const { host_->same_line(); }
     [[nodiscard]] bool button(const char* label) const { return host_->button(label); }
@@ -157,6 +408,31 @@ public:
     bool choice(const char* label, std::int32_t& index, std::span<const char* const> options) const {
         return host_->choice(label, &index, options.data(), static_cast<std::int32_t>(options.size()));
     }
+    // The same by value: ui.choose("Size", size_, {{size::small, "Small"}, {size::large, "Large"}})
+    // Shows nothing while `value` is not one of them.
+    template <typename T>
+    bool choose(const char* label, T& value, std::span<const std::pair<std::type_identity_t<T>, const char*>> options) const {
+        std::vector<const char*> names;
+        for (const auto& option : options) names.push_back(option.second);
+        const auto chosen = std::ranges::find(options, value, [](const auto& option) -> const T& { return option.first; });
+        auto index = chosen == options.end() ? std::int32_t{-1} : static_cast<std::int32_t>(chosen - options.begin());
+        if (!choice(label, index, names)) return false;
+        value = options[static_cast<std::size_t>(index)].first;
+        return true;
+    }
+    template <typename T>
+    bool choose(const char* label, T& value, std::initializer_list<std::pair<std::type_identity_t<T>, const char*>> options) const {
+        return choose(label, value, std::span{options.begin(), options.size()});
+    }
+    // For up to `capacity` bytes of text.
+    bool text_field(const char* label, std::string& value, std::size_t capacity) const {
+        std::vector<char> buffer(std::max(capacity, value.size()) + 1);
+        std::ranges::copy(value, buffer.begin());
+        if (!host_->text_field(label, buffer.data(), buffer.size())) return false;
+        value = buffer.data();
+        return true;
+    }
+    // The size is in pixels of the screen, of which a phone has about 1000 to 1400 from top to bottom.
     bool image(const std::filesystem::path& file, float width, float height) const {
         return host_->image(file.c_str(), width, height);
     }
@@ -165,7 +441,9 @@ public:
     // outside of them. Without a picture it is the winged orb of the app. A
     // loader that does not have it yet leaves that to its menu.
     bool orb(const std::filesystem::path& picture = {}) const {
-        return SKYMOD_HAS(host_, orb) && host_->orb(picture.empty() ? nullptr : picture.c_str());
+        const bool tapped = SKYMOD_HAS(host_, orb) && host_->orb(picture.empty() ? nullptr : picture.c_str());
+        stay_disabled();
+        return tapped;
     }
     // Pages of a window. Returns whether `index` changed.
     bool tabs(std::int32_t& index, std::span<const char* const> names) const {
@@ -176,15 +454,33 @@ public:
     bool toggle(const char* label, bool& value, const char* help = nullptr) const {
         return SKYMOD_HAS(host_, toggle) ? host_->toggle(label, help, &value) : checkbox(label, value);
     }
-    // Whether the finger just left the last slider after changing it.
+    // Whether the finger just left the last slider or text field after changing it.
     [[nodiscard]] bool edited() const { return SKYMOD_HAS(host_, edited) && host_->edited(); }
 
 private:
     struct closer {
-        const skymod_host* host;
-        ~closer() { host->window_end(); }
+        const ui& drawn;
+        ~closer() {
+            drawn.host_->window_end();
+            drawn.stay_disabled();
+        }
     };
+    struct switcher {
+        const ui& drawn;
+        bool before;
+        ~switcher() { drawn.set_disabled(before); }
+    };
+    void set_disabled(bool value) const {
+        disabled_ = value;
+        if (SKYMOD_HAS(host_, set_disabled)) host_->set_disabled(value);
+    }
+    // The loader starts and ends a window with everything usable.
+    void stay_disabled() const {
+        if (disabled_) set_disabled(true);
+    }
+
     const skymod_host* host_;
+    mutable bool disabled_{false};
 };
 
 namespace detail {

@@ -18,7 +18,18 @@ from the SDK: `templates/cpp` or `templates/rust`. `build.sh` in each builds and
 ```
 
 `id` never changes: it is how an update finds the mod it replaces. It has 2 to 64 characters from a-z, 0-9, dot, dash
-and underscore. `icon` is optional. Everything in an `assets` folder next to `mod.json` is packed too.
+and underscore. `icon` is optional. Everything in an `assets` folder next to `mod.json` is packed too, except `.svg`
+files: the app and the game show PNG, JPEG and WebP.
+
+## What is called when
+
+| | |
+| --- | --- |
+| load (the constructor in C++) | Once, when the mod is on and the game starts, or when it is turned on for the first time while playing |
+| `draw` | Every frame while the mod is on, also while its window is hidden |
+| `enabled_changed` | When the mod is turned off in the game, and when it is turned on again. Not the first time, which is what load is for, and not when the game ends |
+
+Nothing tells a mod that the game ends, because Android can end it at any moment. Save when something changes.
 
 ## C++
 
@@ -109,8 +120,43 @@ void draw(const skymod::ui& ui) {
 }
 ```
 
+More for your window:
+
+| C++ | Rust | |
+| --- | --- | --- |
+| `ui.text("{} clicks", clicks)` | `ui.text(format!("{clicks} clicks"))` | The log takes values in the same way |
+| `ui.text_colored(0xFF9A7A, "No")` | `ui.text_colored(0xFF9A7A, "No")` | A colour, as red, green and blue |
+| `ui.disabled(busy, [&] { ... })` | `ui.disabled(busy, \|\| { ... })` | Greys out what is inside, if `busy` |
+| `ui.choose("Size", size, {{size::small, "Small"}, {size::large, "Large"}})` | `ui.choose("Size", &mut size, &[(Size::Small, "Small"), (Size::Large, "Large")])` | One of several values. `choice` does the same with an index |
+| `ui.image(file, 200, 200)` | `ui.image(&file, 200.0, 200.0)` | In pixels of the screen, of which a phone has about 1000 to 1400 from top to bottom |
+
+**Join controls with `|`, not `||`.** `ui.checkbox(...) || ui.slider(...)` does not even draw the slider in a frame in
+which the box is ticked, so the window flickers. The same goes for an early `return` in the middle of a window.
+
 `tabs`, `toggle` and `slider` look like the menu. If you want a look of your own, draw it with `image` and leave them
 out. In an older version of the app the new controls fall back to plain ones, and there is no orb.
+
+## Settings
+
+`settings` keeps values as lines of `name = value`, which are easy to read and to repair by hand:
+
+```cpp
+skymod::settings settings_{loader.data_folder() / "settings.txt"};
+
+rain_ = settings_.get("rain", false);  // the second is for when there is none yet
+settings_.set("rain", rain_);
+settings_.save();                      // does nothing if nothing changed
+```
+
+```rust
+let mut settings = Settings::open(loader.data_folder().join("settings.txt"))?;
+let rain = settings.get("rain", false);
+settings.set("rain", rain);
+settings.save()?;
+```
+
+A value that no longer fits its type counts as missing. A crash while saving leaves the old file. After a slider or text
+field, save when `edited` says so.
 
 ## Finding a function
 
@@ -127,8 +173,8 @@ and returned:
 
 ```rust
 context.run_lua("_VERSION", move |answer| match answer {
-    Ok(text) => context.info(&format!("the game has {text}")),
-    Err(error) => context.warning(&error.to_string()),
+    Ok(text) => context.info(format!("the game has {text}")),
+    Err(error) => context.warning(error),
 });
 ```
 
@@ -136,8 +182,31 @@ context.run_lua("_VERSION", move |answer| match answer {
 loader.run_lua("_VERSION", [loader](const skymod::lua_answer& answer) { loader.info(answer.text); });
 ```
 
-The answer arrives on a thread of the game, so be quick there and guard what you share with `draw`. In C, check
-`SKYMOD_HAS(host, run_lua)` first. Try scripts out with the console described in [tools.md](tools.md).
+The answer arrives on a thread of the game, so be quick there and guard what you share with `draw`. If the game never
+uses Lua again, there is none. In C, check `SKYMOD_HAS(host, run_lua)` first. Try scripts out with the console described
+in [tools.md](tools.md).
+
+`ask_lua` takes care of both: ask once, then look for the answer in every draw. After a while (10 seconds if you do not say how long in C++) it
+ends with an error that is `late`. The game may still run the script after that, so leave a switch as it is then.
+
+```cpp
+if (ui.button("Where am I?")) question_ = loader_.ask_lua("sky.level()");  // std::optional<skymod::lua_question>
+if (question_) {
+    if (const auto answer = question_->poll()) place_ = answer->ok ? answer->text : answer->problem().message;
+}
+```
+
+```rust
+if ui.button("Where am I?") {
+    self.question = Some(self.context.ask_lua("sky.level()", Duration::from_secs(10)));  // Option<Question>
+}
+if let Some(answer) = self.question.as_mut().and_then(Question::poll) {
+    self.place = answer.unwrap_or_else(|error| error.message);
+}
+```
+
+An error comes in parts: `message`, the `line` of the script, what it `printed` before, and the `trace` of calls. With
+`run_lua` you get them from `answer.problem()` in C++ and `LuaError::from(error)` in Rust.
 
 ### Effects of the game
 
@@ -174,6 +243,17 @@ both times means it was over at once, and is one for `start` or `keep`.
 - Save files in the data folder. It is kept when the mod is updated.
 - Two mods can hook the same function. They cannot patch the same bytes: the second one is refused.
 - A patch of one aligned instruction is safe while the game runs. Use longer ones only where it cannot be running.
+
+## Test on your PC
+
+Starting the game for every change is slow. Keep what your mod decides apart from what it draws, and test that part on
+the PC, where neither the game nor the app is needed.
+
+- **Rust:** `cargo test` builds for the PC and runs your `#[test]` functions. `Settings` and `LuaError` work there too.
+  A `Context` or a `Ui` exists only in the game, so give your functions the values they need instead.
+- **C++:** put it in a header and write a small program that includes it. `skymod.hpp` compiles on a PC with C++20.
+
+A script for the game can be tried in the Lua console, or on a PC with `lua5.2` and tables that stand in for the game's.
 
 ## Pack and try it
 

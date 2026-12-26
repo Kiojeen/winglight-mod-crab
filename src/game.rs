@@ -1,6 +1,6 @@
 //! What the crab asks of the game, as scripts for its Lua.
 
-use skymod::Result;
+use skymod::LuaError;
 
 use crate::crab::{Color, Moment};
 
@@ -29,10 +29,9 @@ sky.start("AvatarDoShout", how)"#
     }
 
     /// Makes sense of what the script answered.
-    pub fn outcome(self, answer: Result<String>) -> Moment {
+    pub fn outcome(self, answer: Result<String, LuaError>) -> Moment {
         match (answer, self) {
-            // After the first line comes where in the script it happened, which the log has too.
-            (Err(error), _) => Moment::Failed(error.to_string().lines().next().unwrap_or_default().to_owned()),
+            (Err(error), _) => Moment::Failed(error.message),
             (Ok(text), _) if text == UNAVAILABLE => Moment::Unavailable,
             (Ok(place), Self::Place) => Moment::Arrived(place),
             (Ok(_), Self::Snap(_)) => Moment::Snapped,
@@ -66,7 +65,7 @@ mod tests {
         assert_eq!(Request::Place.outcome(dawn()), Moment::Arrived("Dawn".to_owned()));
         assert_eq!(SNAP.outcome(Ok(String::new())), Moment::Snapped);
         assert_eq!(SNAP.outcome(Ok(UNAVAILABLE.to_owned())), Moment::Unavailable);
-        let error = Error::new("script:1: no\nstack traceback:");
-        assert_eq!(SNAP.outcome(Err(error)), Moment::Failed("script:1: no".to_owned()));
+        let error = LuaError::from(Error::new("script:1: no\nstack traceback:\n\tin main chunk"));
+        assert_eq!(SNAP.outcome(Err(error)), Moment::Failed("no".to_owned()));
     }
 }

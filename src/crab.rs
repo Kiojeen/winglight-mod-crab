@@ -11,6 +11,11 @@ pub fn shell_color(rust: f32) -> Color {
     std::array::from_fn(|i| POLISHED_COPPER[i] + (DEEP_RUST[i] - POLISHED_COPPER[i]) * rust)
 }
 
+/// The colour as `0xRRGGBB`.
+pub fn as_number(color: Color) -> u32 {
+    color.into_iter().fold(0, |number, part| number << 8 | (part.clamp(0.0, 1.0) * 255.0).round() as u32)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Temper {
     #[default]
@@ -76,6 +81,12 @@ mod tests {
         for (mixed, rust) in shell_color(1.0).into_iter().zip(DEEP_RUST) {
             assert!((mixed - rust).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn colors_become_numbers() {
+        assert_eq!(as_number([1.0, 0.5, 0.0]), 0xFF_80_00);
+        assert_eq!(as_number([9.0, -1.0, f32::NAN]), 0xFF_00_00);
     }
 
     #[test]

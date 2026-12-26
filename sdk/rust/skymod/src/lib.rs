@@ -17,7 +17,7 @@
 //!             if ui.button("Click me") {
 //!                 self.clicks += 1;
 //!             }
-//!             ui.text(&format!("{} clicks", self.clicks));
+//!             ui.text(format!("{} clicks", self.clicks));
 //!         });
 //!     }
 //! }
@@ -29,11 +29,15 @@ mod context;
 #[doc(hidden)]
 pub mod entry;
 mod hook;
+mod lua;
 pub mod raw;
+mod settings;
 mod ui;
 
 pub use context::{Context, Error, Loader, Result, Target};
 pub use hook::{Function, Hook};
+pub use lua::{LuaError, Question};
+pub use settings::Settings;
 pub use ui::Ui;
 
 /// A mod. One value is created when the user first turns it on, and it is kept until the game ends.
@@ -44,7 +48,8 @@ pub trait Mod: Sized + Send + 'static {
     /// Called every frame while the mod is on.
     fn draw(&mut self, _ui: &Ui) {}
 
-    /// The user turned the mod on or off in the game. Hooks are switched by the loader.
+    /// The user turned the mod off in the game, or on again. Turning it on for the first time calls
+    /// [`load`](Self::load) instead, and the end of the game calls nothing. Hooks are switched by the loader.
     fn enabled_changed(&mut self, _enabled: bool) {}
 }
 

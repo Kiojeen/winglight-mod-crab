@@ -107,7 +107,8 @@ typedef struct skymod_host {
     bool (*slider_int)(const char* label, int32_t* value, int32_t minimum, int32_t maximum);
     bool (*choice)(const char* label, int32_t* index, const char* const* options, int32_t count);
     bool (*text_field)(const char* label, char* buffer, size_t capacity);
-    /* PNG, JPEG or WebP. Loaded once, then kept. */
+    /* PNG, JPEG or WebP, and its size in pixels of the screen. Loaded once, then
+     * kept. Returns whether it could be shown. */
     bool (*image)(const char* path, float width, float height);
 
     /* Playing, from any thread. Button codes are Android key codes, such as 96 for gamepad A. */
@@ -148,6 +149,11 @@ typedef struct skymod_host {
     /* Whether the finger just left the last slider or text field after changing
      * it. For work that is too slow for every step of a drag. */
     bool (*edited)(void);
+    /* Greys out the controls that follow, until it is called with false. They
+     * cannot be used. A window starts and ends with it off. */
+    void (*set_disabled)(bool disabled);
+    /* `text` in a colour of your own, 0xRRGGBB. */
+    void (*text_colored)(const char* text, uint32_t color);
 } skymod_host;
 
 typedef struct skymod_definition {
@@ -168,7 +174,8 @@ typedef struct skymod_definition {
     skymod_status (*load)(skymod_self* self, const skymod_host* host);
     /* Called every frame while the mod is on. May be NULL. */
     void (*draw)(skymod_self* self);
-    /* The user turned the mod on or off in the game. May be NULL. */
+    /* The user turned the mod off in the game, or on again. Turning it on for
+     * the first time calls load instead. Not called when the game ends. May be NULL. */
     void (*enabled_changed)(skymod_self* self, bool enabled);
 } skymod_definition;
 
