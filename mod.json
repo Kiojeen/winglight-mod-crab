@@ -1,0 +1,9 @@
+{
+    "id": "git.kiojeen.rustycrab",
+    "name": "Rusty Crab",
+    "version": "1.0.0",
+    "author": "Kiojeen",
+    "description": "A small crab written in Rust. It knows where you are, snaps its claws in the colour of its shell, and remembers you.",
+    "library": "librustycrab.so",
+    "icon": "assets/icon.png"
+}

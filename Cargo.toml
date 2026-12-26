@@ -1,0 +1,17 @@
+[package]
+name = "rustycrab"
+version = "1.0.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+skymod = { path = "sdk/rust/skymod" }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = true
+strip = true
