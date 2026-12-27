@@ -44,7 +44,7 @@ You can install the NDK with Android Studio (SDK Manager → SDK Tools → NDK) 
 sdkmanager --install "ndk;28.2.13676358"
 ```
 
-The folder `sdk` is a copy of the Winglight SDK (from Winglight commit `b919f82`), so you don't need the Winglight
+The folder `sdk` is a copy of the Winglight SDK (from Winglight commit `9ba16c0`), so you don't need the Winglight
 project itself. To use a newer SDK, replace the folder with a newer copy.
 
 ## Build
@@ -114,7 +114,7 @@ Winglight offers it as an update under **Get our mods**.
 | `assets/` | `icon.png` (packed) and `icon.svg` (the drawing it came from, not packed) |
 | `mod.json` | The mod's id, name, version, author, description, library and icon |
 | `build.sh` | Builds and packs the mod |
-| `sdk/` | A copy of the Winglight SDK: C headers, the `skymod` Rust crate and `pack.py` |
+| `sdk/` | A copy of the Winglight SDK: C headers, the `skymod` Rust crate, templates and `pack.py` |
 | `.github/workflows/build.yml` | CI and releases |
 
 ## Read more

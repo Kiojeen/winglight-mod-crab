@@ -56,6 +56,19 @@ pub struct Target<'a> {
     pub library: Option<&'a str>,
 }
 
+/// One of the loader's styles for the whole picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenStyle {
+    /// Such as "Oil paint".
+    pub name: String,
+    /// Such as "Painted", for keeping similar ones together.
+    pub group: String,
+    /// What it looks like, in a sentence.
+    pub description: String,
+    /// `0xRRGGBB` that stands for it.
+    pub color: u32,
+}
+
 /// The loader, as seen by one mod. Cheap to copy, and usable from any thread.
 #[derive(Clone, Copy)]
 pub struct Context {
@@ -74,6 +87,15 @@ impl Context {
     /// Both must come from the loader's call to `load`.
     pub(crate) unsafe fn new(myself: *mut raw::Myself, host: &'static raw::Host) -> Self {
         Self { myself, host }
+    }
+
+    /// A context for Rust code inside a mod made in another language, such as a library linked into a C++ mod.
+    ///
+    /// # Safety
+    /// `myself` and `host` must be what the loader gave that mod's `load`, and `host` must not be null.
+    pub unsafe fn from_raw(myself: *mut raw::Myself, host: *const raw::Host) -> Self {
+        // SAFETY: the caller passes the loader's table, which lives until the game ends.
+        unsafe { Self::new(myself, &*host) }
     }
 
     pub(crate) fn host(self) -> &'static raw::Host {
@@ -126,6 +148,18 @@ impl Context {
         unsafe { (self.host.log)(self.myself, level, c_text(&message.to_string()).as_ptr()) }
     }
 
+    /// Gives your windows the look of the app's menu: dark glass, blue light and a night sky. Without it they have
+    /// Dear ImGui's own dark look, for you to make anything of with [`Ui::push_style_color`](crate::Ui::push_style_color)
+    /// and [`Ui::push_style_var`](crate::Ui::push_style_var). Best called from [`Mod::load`](crate::Mod::load). An older
+    /// loader has only the menu's look.
+    pub fn use_winglight_style(self, use_it: bool) {
+        if (self.host.struct_size as usize) < offset_of!(raw::Host, use_winglight_style) + size_of::<usize>() {
+            return;
+        }
+        // SAFETY: `myself` is valid, and the loader has this function (checked above).
+        unsafe { (self.host.use_winglight_style)(self.myself, use_it) }
+    }
+
     /// Presses and releases a button. Codes are Android key codes, such as 96 for gamepad A.
     pub fn press_button(self, key_code: i32) {
         // SAFETY: takes any value, from any thread.
@@ -143,6 +177,62 @@ impl Context {
     pub fn set_look(self, speed: f32, invert_vertical: bool) {
         // SAFETY: takes any value, from any thread.
         unsafe { (self.host.set_look)(speed, invert_vertical) }
+    }
+
+    /// The loader's styles for the whole picture, as name, group, description and a colour that stands for each.
+    /// Empty when the game draws in a way they cannot work with.
+    pub fn screen_styles(self) -> Vec<ScreenStyle> {
+        if (self.host.struct_size as usize) < offset_of!(raw::Host, set_screen_style) + size_of::<usize>() {
+            return Vec::new();
+        }
+        let mut first = ptr::null();
+        // SAFETY: the loader sets `first` to as many styles as it returns, which live until the game ends.
+        let count = unsafe { (self.host.screen_styles)(&mut first) };
+        let count = usize::try_from(count).unwrap_or(0);
+        if first.is_null() || count == 0 {
+            return Vec::new();
+        }
+        // SAFETY: as above.
+        let styles = unsafe { std::slice::from_raw_parts(first, count) };
+        styles
+            .iter()
+            .map(|style| ScreenStyle {
+                // SAFETY: the loader's texts are never null and end in a zero byte.
+                name: unsafe { text_from(style.name) },
+                group: unsafe { text_from(style.group) },
+                description: unsafe { text_from(style.description) },
+                color: style.color,
+            })
+            .collect()
+    }
+
+    /// Which OpenGL context the menu draws in: 1 for the first, one more each time its surface is made again (the
+    /// screen turns, or the game comes back to the front). 0 from a loader too old to say.
+    ///
+    /// OpenGL names made under an earlier one are gone and may already belong to someone else: forget them without
+    /// deleting them (`std::mem::forget`), then make new ones.
+    pub fn graphics_generation(self) -> u32 {
+        if (self.host.struct_size as usize) < offset_of!(raw::Host, graphics_generation) + size_of::<usize>() {
+            return 0;
+        }
+        // SAFETY: the loader has this function (checked above), and it takes nothing.
+        unsafe { (self.host.graphics_generation)() }
+    }
+
+    /// Shows one of [`Context::screen_styles`] at `strength` from 0 to 1, or none. It goes back to none when the mod
+    /// is turned off.
+    pub fn set_screen_style(self, index: Option<usize>, strength: f32) -> Result<()> {
+        if (self.host.struct_size as usize) < offset_of!(raw::Host, set_screen_style) + size_of::<usize>() {
+            return if index.is_some() { Err(Error::new("needs a newer version of the app")) } else { Ok(()) };
+        }
+        let chosen = index.and_then(|index| i32::try_from(index).ok()).unwrap_or(-1);
+        // SAFETY: `myself` is valid, and the loader takes any index.
+        let status = unsafe { (self.host.set_screen_style)(self.myself, chosen, strength) };
+        if status == raw::OK {
+            return Ok(());
+        }
+        // SAFETY: as above, and the loader never returns null here.
+        Err(Error(unsafe { text_from((self.host.last_error)(self.myself)) }))
     }
 
     /// Runs a script in the game's own Lua as soon as the game allows it, and does not wait. An expression gives its

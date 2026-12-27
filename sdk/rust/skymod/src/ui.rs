@@ -1,5 +1,7 @@
 use std::cell::Cell;
-use std::ffi::{CStr, c_char};
+use std::any::Any;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::fmt::Display;
 use std::marker::PhantomData;
 use std::mem::offset_of;
@@ -9,6 +11,31 @@ use std::ptr;
 
 use crate::context::c_text;
 use crate::raw;
+pub use crate::raw::View;
+
+/// A switch drawn by [`Ui::tiles`].
+#[derive(Clone, Copy, Debug)]
+pub struct Tile<'a> {
+    /// What the tile says.
+    pub name: &'a str,
+    /// One of the icons the loader knows (see `skymod.h`), or empty for the first letter of the name.
+    pub icon: &'a str,
+    /// `0xRRGGBB`, the colour of its light.
+    pub color: u32,
+    /// Shown below the tiles once it has been touched. May be empty.
+    pub help: &'a str,
+}
+
+/// A picture with a name over it, drawn by [`Ui::cards`].
+#[derive(Clone, Copy, Debug)]
+pub struct Card<'a> {
+    /// What the card says.
+    pub name: &'a str,
+    /// The full path of a PNG, JPEG or WebP picture of 16:9, best about 480 by 270 pixels.
+    pub picture: &'a Path,
+    /// `0xRRGGBB`, what the card shows until the picture is there, or if it cannot be read.
+    pub color: u32,
+}
 
 /// Draws in the game. Only available inside [`Mod::draw`](crate::Mod::draw).
 ///
@@ -17,7 +44,7 @@ use crate::raw;
 ///
 /// Join controls with `|` and not `||`, which leaves out the rest of them in the frame in which the first one changes.
 pub struct Ui {
-    host: &'static raw::Host,
+    pub(crate) host: &'static raw::Host,
     disabled: Cell<bool>,
     not_send: PhantomData<*const ()>,
 }
@@ -29,6 +56,16 @@ impl Ui {
     /// Must be called from the loader's call to `draw`, and dropped before it returns.
     pub(crate) unsafe fn new(host: &'static raw::Host) -> Self {
         Self { host, disabled: Cell::new(false), not_send: PhantomData }
+    }
+
+    /// Controls for Rust code inside a mod made in another language, drawn where that mod is drawing now.
+    ///
+    /// # Safety
+    /// Must be called from inside that mod's `draw`, on its thread, and dropped before it returns. `host` must be what
+    /// the loader gave that mod's `load`.
+    pub unsafe fn from_raw(host: *const raw::Host) -> Self {
+        // SAFETY: as the caller promises.
+        unsafe { Self::new(&*host) }
     }
 
     /// A window of your own. `content` runs when any of it can be seen.
@@ -174,7 +211,7 @@ impl Ui {
     }
 
     /// Whether the loader has the function at this place in [`raw::Host`].
-    fn has(&self, offset: usize) -> bool {
+    pub(crate) fn has(&self, offset: usize) -> bool {
         self.host.struct_size as usize >= offset + size_of::<usize>()
     }
 
@@ -183,7 +220,7 @@ impl Ui {
     ///
     /// A loader that does not have it yet shows nothing, and leaves your windows to its menu.
     pub fn orb(&self, picture: Option<&Path>) -> bool {
-        let path = picture.map(|file| std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap_or_default());
+        let path = picture.map(|file| CString::new(file.as_os_str().as_bytes()).unwrap_or_default());
         let pointer = path.as_ref().map_or(ptr::null(), |path| path.as_ptr());
         // SAFETY: see above. The path lives through the call.
         let tapped = self.has_new_controls() && unsafe { (self.host.orb)(pointer) };
@@ -222,11 +259,229 @@ impl Ui {
         self.has_new_controls() && unsafe { (self.host.edited)() }
     }
 
+    /// Whether the loader has the controls that came with version 0.2 of the app.
+    fn has_styled_controls(&self) -> bool {
+        self.has(offset_of!(raw::Host, tiles))
+    }
+
+    /// A picture you draw yourself with OpenGL ES 3, for something to look at from all sides.
+    ///
+    /// While `draw` runs the loader's OpenGL context is current. Render into `texture` (a `GL_TEXTURE_2D`, rows from
+    /// the bottom up, alpha showing the backdrop) at `view.width` by `view.height` pixels, then call this to show it
+    /// full width and `height` dp tall (0: square). Colours are taken as multiplied by alpha already, which is what
+    /// blending with `glBlendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)` onto a clear of
+    /// zeros gives. Add one to `view.revision` with each new picture, or it is not shown while nothing else in the
+    /// menu changes. Put back the framebuffer and state you found. Dragging turns
+    /// `view.yaw` and `view.pitch`, a flick keeps it spinning, the view's + and - change `view.zoom`, and a double tap
+    /// puts it all back. Returns whether it is being touched. An older loader shows a line saying it needs a newer one.
+    pub fn view3d(&self, label: &str, texture: u32, height: f32, view: &mut View) -> bool {
+        if !self.has(offset_of!(raw::Host, view3d)) {
+            self.text("This view needs a newer Winglight.");
+            return false;
+        }
+        let label = c_text(label);
+        // SAFETY: the loader has this function (checked above); the label and view live through the call.
+        unsafe { (self.host.view3d)(label.as_ptr(), texture, height, view) }
+    }
+
+    /// A heading for the controls that follow. An older loader shows it as text.
+    pub fn section(&self, title: &str) {
+        if !self.has_styled_controls() {
+            return self.text(title);
+        }
+        // SAFETY: see above.
+        unsafe { (self.host.section)(c_text(title).as_ptr()) }
+    }
+
+    /// One of several, as pills that wrap onto more rows. An empty label shows none. Returns whether `index` changed.
+    pub fn pills(&self, label: &str, index: &mut usize, options: &[&str]) -> bool {
+        if !self.has_styled_controls() {
+            return self.choice(if label.is_empty() { "##pills" } else { label }, index, options);
+        }
+        let texts: Vec<_> = options.iter().map(|option| c_text(option)).collect();
+        let pointers: Vec<_> = texts.iter().map(|text| text.as_ptr()).collect();
+        let label = (!label.is_empty()).then(|| c_text(label));
+        let mut chosen = i32::try_from(*index).unwrap_or(-1);
+        let count = i32::try_from(pointers.len()).unwrap_or(i32::MAX);
+        // SAFETY: see above. The texts live through the call.
+        let changed = unsafe {
+            (self.host.pills)(label.as_ref().map_or(ptr::null(), |label| label.as_ptr()), &mut chosen, pointers.as_ptr(), count)
+        };
+        *index = usize::try_from(chosen).unwrap_or(*index);
+        changed
+    }
+
+    /// One of several, as tiles of colour (`0xRRGGBB`) with the name in each. Returns whether `index` changed.
+    pub fn swatches(&self, label: &str, index: &mut usize, options: &[(&str, u32)]) -> bool {
+        let names: Vec<_> = options.iter().map(|(name, _)| *name).collect();
+        if !self.has_styled_controls() {
+            return self.choice(if label.is_empty() { "##swatches" } else { label }, index, &names);
+        }
+        let texts: Vec<_> = names.iter().map(|name| c_text(name)).collect();
+        let pointers: Vec<_> = texts.iter().map(|text| text.as_ptr()).collect();
+        let colors: Vec<_> = options.iter().map(|(_, color)| *color).collect();
+        let label = (!label.is_empty()).then(|| c_text(label));
+        let mut chosen = i32::try_from(*index).unwrap_or(-1);
+        let count = i32::try_from(pointers.len()).unwrap_or(i32::MAX);
+        // SAFETY: see above. The names and colours are as many as `count`, and live through the call.
+        let changed = unsafe {
+            (self.host.swatches)(
+                label.as_ref().map_or(ptr::null(), |label| label.as_ptr()),
+                &mut chosen,
+                pointers.as_ptr(),
+                colors.as_ptr(),
+                count,
+            )
+        };
+        *index = usize::try_from(chosen).unwrap_or(*index);
+        changed
+    }
+
+    /// One of several, as pictures with the name over each. Each picture is read when it first comes into sight. An
+    /// older loader shows the names as pills. Returns whether `index` changed.
+    pub fn cards(&self, label: &str, index: &mut usize, cards: &[Card<'_>]) -> bool {
+        if !self.has(offset_of!(raw::Host, cards)) {
+            let names: Vec<_> = cards.iter().map(|card| card.name).collect();
+            return self.pills(label, index, &names);
+        }
+        let texts: Vec<_> = cards.iter().map(|card| c_text(card.name)).collect();
+        let files: Vec<_> = cards.iter().map(|card| c_path(card.picture)).collect();
+        let names: Vec<_> = texts.iter().map(|text| text.as_ptr()).collect();
+        let pictures: Vec<_> = files.iter().map(|file| file.as_ptr()).collect();
+        let colors: Vec<_> = cards.iter().map(|card| card.color).collect();
+        let label = (!label.is_empty()).then(|| c_text(label));
+        let mut chosen = i32::try_from(*index).unwrap_or(-1);
+        let count = i32::try_from(cards.len()).unwrap_or(i32::MAX);
+        // SAFETY: see above. The names, pictures and colours are as many as `count`, and live through the call.
+        let changed = unsafe {
+            (self.host.cards)(
+                label.as_ref().map_or(ptr::null(), |label| label.as_ptr()),
+                &mut chosen,
+                names.as_ptr(),
+                pictures.as_ptr(),
+                colors.as_ptr(),
+                count,
+            )
+        };
+        *index = usize::try_from(chosen).unwrap_or(*index);
+        changed
+    }
+
+    /// A wide, lit button for the main thing a page does.
+    pub fn action(&self, label: &str) -> bool {
+        if !self.has_styled_controls() {
+            return self.button(label);
+        }
+        // SAFETY: see above.
+        unsafe { (self.host.action)(c_text(label).as_ptr()) }
+    }
+
+    /// The night sky and the winged orb over the whole screen, `amount` from 0 to 1, for as long as it is called in
+    /// each draw. Touches still go through. An older loader shows nothing.
+    pub fn veil(&self, amount: f32, title: &str, subtitle: &str) {
+        if !self.has_styled_controls() {
+            return;
+        }
+        let (title, subtitle) = (c_text(title), c_text(subtitle));
+        // SAFETY: see above.
+        unsafe { (self.host.veil)(amount, title.as_ptr(), subtitle.as_ptr()) }
+    }
+
+    /// Pages down the left of the window, each `(name, icon)`, and the chosen one beside them, drawn by `page`. See
+    /// `skymod.h` for the icons the loader knows. `page` is given the chosen page. Returns whether `index` changed. An
+    /// older loader shows tabs above it.
+    pub fn rail<F: FnOnce(usize)>(&self, index: &mut usize, pages: &[(&str, &str)], page: F) -> bool {
+        let names: Vec<_> = pages.iter().map(|(name, _)| *name).collect();
+        if !self.has_styled_controls() {
+            let changed = self.tabs(index, &names);
+            page(*index);
+            return changed;
+        }
+        struct Call<F> {
+            page: Option<F>,
+            /// The page the loader has chosen by the time it asks for it.
+            chosen: *const i32,
+            panic: Option<Box<dyn Any + Send>>,
+        }
+        // A panic must not unwind through the loader, so it is carried over and resumed on this side.
+        unsafe extern "C" fn draw_page<F: FnOnce(usize)>(context: *mut c_void) {
+            // SAFETY: `context` is the `Call<F>` below, which outlives the loader's call, and so does `chosen`.
+            let call = unsafe { &mut *context.cast::<Call<F>>() };
+            let chosen = usize::try_from(unsafe { *call.chosen }).unwrap_or(0);
+            if let Some(page) = call.page.take() {
+                call.panic = catch_unwind(AssertUnwindSafe(|| page(chosen))).err();
+            }
+        }
+        let texts: Vec<_> = names.iter().map(|name| c_text(name)).collect();
+        let icons: Vec<_> = pages.iter().map(|(_, icon)| c_text(icon)).collect();
+        let name_pointers: Vec<_> = texts.iter().map(|text| text.as_ptr()).collect();
+        let icon_pointers: Vec<_> = icons.iter().map(|text| text.as_ptr()).collect();
+        let count = i32::try_from(name_pointers.len()).unwrap_or(i32::MAX);
+        let mut chosen = i32::try_from(*index).unwrap_or(0);
+        // One pointer for the loader to write and the page to read, so that neither borrow outlives the other.
+        let chosen_at: *mut i32 = &raw mut chosen;
+        let mut call = Call { page: Some(page), chosen: chosen_at, panic: None };
+        // SAFETY: see above. The names, icons and `call` live through the call.
+        let changed = unsafe {
+            (self.host.rail)(
+                chosen_at,
+                name_pointers.as_ptr(),
+                icon_pointers.as_ptr(),
+                count,
+                draw_page::<F>,
+                (&raw mut call).cast(),
+            )
+        };
+        *index = usize::try_from(chosen).unwrap_or(*index);
+        if let Some(panic) = call.panic {
+            resume_unwind(panic);
+        }
+        changed
+    }
+
+    /// Switches as tiles of light, three in a row. `on` is as long as `tiles`. Returns which one the user switched. An
+    /// older loader shows toggles.
+    pub fn tiles(&self, label: &str, tiles: &[Tile<'_>], on: &mut [bool]) -> Option<usize> {
+        let count = tiles.len().min(on.len());
+        if !self.has_styled_controls() {
+            let mut switched = None;
+            for (index, (tile, value)) in tiles.iter().zip(on.iter_mut()).enumerate() {
+                if self.toggle(tile.name, tile.help, value) {
+                    switched = Some(index);
+                }
+            }
+            return switched;
+        }
+        let texts: Vec<_> = tiles[..count].iter().map(|tile| (c_text(tile.name), c_text(tile.icon), c_text(tile.help))).collect();
+        let names: Vec<_> = texts.iter().map(|text| text.0.as_ptr()).collect();
+        let icons: Vec<_> = texts.iter().map(|text| text.1.as_ptr()).collect();
+        let helps: Vec<_> = texts.iter().map(|text| text.2.as_ptr()).collect();
+        let colors: Vec<_> = tiles[..count].iter().map(|tile| tile.color).collect();
+        let label = c_text(label);
+        // SAFETY: see above. Every list has `count` entries, and all of them live through the call.
+        let switched = unsafe {
+            (self.host.tiles)(
+                label.as_ptr(),
+                on.as_mut_ptr(),
+                names.as_ptr(),
+                icons.as_ptr(),
+                colors.as_ptr(),
+                helps.as_ptr(),
+                i32::try_from(count).unwrap_or(i32::MAX),
+            )
+        };
+        usize::try_from(switched).ok()
+    }
+
     /// A PNG, JPEG or WebP picture. The size is in pixels of the screen, of which a phone has about 1000 to 1400 from
     /// top to bottom. Returns whether it could be shown.
     pub fn image(&self, file: &Path, width: f32, height: f32) -> bool {
-        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap_or_default();
+        let path = c_path(file);
         // SAFETY: see above.
         unsafe { (self.host.image)(path.as_ptr(), width, height) }
     }
+}
+
+fn c_path(file: &Path) -> CString {
+    CString::new(file.as_os_str().as_bytes()).unwrap_or_default()
 }

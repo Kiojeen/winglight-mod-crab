@@ -96,9 +96,11 @@ fn describe(panic: &(dyn Any + Send)) -> String {
 pub(crate) mod tests {
     use std::cell::RefCell;
     use std::ffi::{CStr, CString, c_char};
+    use std::mem::offset_of;
+    use std::path::Path;
 
     use super::*;
-    use crate::{Error, Result};
+    use crate::{Card, Error, Result};
 
     thread_local! {
         static HEARD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -288,6 +290,62 @@ pub(crate) mod tests {
         let mut value = "neither";
         let seen = [(); 3].map(|()| (ui.choose("Letter", &mut value, &options), value));
         assert_eq!(seen, [(true, "a"), (true, "b"), (false, "b")]);
+    }
+
+    #[test]
+    fn cards_are_pills_in_an_older_loader() {
+        unsafe extern "C" fn cards(
+            _: *const c_char,
+            index: *mut i32,
+            names: *const *const c_char,
+            pictures: *const *const c_char,
+            colors: *const u32,
+            count: i32,
+        ) -> bool {
+            assert_eq!(count, 2);
+            // SAFETY: the crate passes as many of each as `count`.
+            unsafe {
+                hear(*names.add(1));
+                hear(*pictures.add(1));
+                assert_eq!(*colors.add(1), 0x00_FF00);
+                *index = 1;
+            }
+            true
+        }
+        unsafe extern "C" fn pills(_: *const c_char, index: *mut i32, names: *const *const c_char, count: i32) -> bool {
+            assert_eq!(count, 2);
+            // SAFETY: as above.
+            unsafe {
+                hear(*names);
+                *index = 0;
+            }
+            true
+        }
+        let all = [
+            Card { name: "Cave", picture: Path::new("/a/cave.webp"), color: 0xFF_0000 },
+            Card { name: "Village", picture: Path::new("/a/village.webp"), color: 0x00_FF00 },
+        ];
+        let mut index = 0;
+        // SAFETY: the test host has no frames.
+        let new = unsafe {
+            Ui::new(host_with(|host| {
+                host.struct_size = u32::try_from(size_of::<raw::Host>()).unwrap();
+                host.cards = cards;
+            }))
+        };
+        assert!(new.cards("", &mut index, &all));
+        assert_eq!(index, 1);
+        assert_eq!(heard(), ["Village", "/a/village.webp"]);
+        // SAFETY: as above.
+        let old = unsafe {
+            Ui::new(host_with(|host| {
+                host.struct_size = u32::try_from(offset_of!(raw::Host, cards)).unwrap();
+                host.pills = pills;
+            }))
+        };
+        assert!(old.cards("", &mut index, &all));
+        assert_eq!(index, 0);
+        assert_eq!(heard(), ["Cave"]);
     }
 
     #[test]

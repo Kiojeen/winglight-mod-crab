@@ -177,11 +177,37 @@ public:
         check(host_->patch(self_, address, bytes.data(), bytes.size()));
     }
 
+    // Your windows have Dear ImGui's own dark look, for you to make anything of
+    // (see ui::push_color and ui::push_style). This gives them the look of the
+    // app's menu instead: dark glass, blue light and a night sky. Best called
+    // from your constructor. An older loader has only the menu's look.
+    void use_winglight_style(bool use = true) const {
+        if (SKYMOD_HAS(host_, use_winglight_style)) host_->use_winglight_style(self_, use);
+    }
+
     // Android key codes, such as 96 for gamepad A.
     void press_button(std::int32_t key_code) const { host_->press_button(key_code); }
     // Moves the camera closer, or further away when negative.
     void scroll_camera(float amount) const { host_->scroll_camera(amount); }
     void set_look(float speed, bool invert_vertical) const { host_->set_look(speed, invert_vertical); }
+
+    // The loader's styles for the whole picture. Empty when the game draws in a way they cannot work with.
+    [[nodiscard]] std::span<const skymod_screen_style> screen_styles() const {
+        if (!SKYMOD_HAS(host_, screen_styles)) return {};
+        const skymod_screen_style* styles = nullptr;
+        const auto count = host_->screen_styles(&styles);
+        if (styles == nullptr || count <= 0) return {};
+        return {styles, static_cast<std::size_t>(count)};
+    }
+    // Shows one of them at `strength` from 0 to 1, or none when `index` is empty. Throws when it cannot.
+    void set_screen_style(std::optional<std::size_t> index, float strength = 1.0F) const {
+        if (!SKYMOD_HAS(host_, set_screen_style)) {
+            if (!index) return;
+            throw error("needs a newer version of the app");
+        }
+        const auto chosen = index ? static_cast<std::int32_t>(*index) : std::int32_t{-1};
+        if (host_->set_screen_style(self_, chosen, strength) != SKYMOD_OK) throw error(host_->last_error(self_));
+    }
 
     // Runs a script in the game's own Lua as soon as the game allows it, and does
     // not wait. `done` is called on a thread of the game, so guard what it shares
@@ -457,6 +483,187 @@ public:
     // Whether the finger just left the last slider or text field after changing it.
     [[nodiscard]] bool edited() const { return SKYMOD_HAS(host_, edited) && host_->edited(); }
 
+    // A heading for the controls that follow. An older loader shows it as text.
+    void section(const char* title) const {
+        if (SKYMOD_HAS(host_, section)) host_->section(title);
+        else text(title);
+    }
+    // One of several, as pills that wrap. An older loader shows a list to choose from.
+    bool pills(const char* label, std::int32_t& index, std::span<const char* const> options) const {
+        if (!SKYMOD_HAS(host_, pills)) return choice(label != nullptr ? label : "##pills", index, options);
+        return host_->pills(label, &index, options.data(), static_cast<std::int32_t>(options.size()));
+    }
+    // One of several, as tiles of colour (0xRRGGBB). `colors` is as long as `names`.
+    bool swatches(const char* label, std::int32_t& index, std::span<const char* const> names, std::span<const std::uint32_t> colors) const {
+        if (!SKYMOD_HAS(host_, swatches) || colors.size() < names.size()) return choice(label != nullptr ? label : "##swatches", index, names);
+        return host_->swatches(label, &index, names.data(), colors.data(), static_cast<std::int32_t>(names.size()));
+    }
+    // A card of `cards`: its name over a picture (a full path, see image). `color`,
+    // as 0xRRGGBB, is there until the picture is, or without one.
+    struct card {
+        std::string name;
+        std::filesystem::path picture;
+        std::uint32_t color = 0x3480F0;
+    };
+    // One of several, as pictures with the name over each. Each is read when it
+    // first comes into sight. An older loader shows the names as pills.
+    bool cards(const char* label, std::int32_t& index, std::span<const card> all) const {
+        std::vector<const char*> names;
+        std::vector<const char*> pictures;
+        std::vector<std::uint32_t> colors;
+        for (const card& each : all) {
+            names.push_back(each.name.c_str());
+            pictures.push_back(each.picture.empty() ? nullptr : each.picture.c_str());
+            colors.push_back(each.color);
+        }
+        if (!SKYMOD_HAS(host_, cards)) return pills(label, index, names);
+        return host_->cards(label, &index, names.data(), pictures.data(), colors.data(), static_cast<std::int32_t>(all.size()));
+    }
+    // A wide, lit button for the main thing a page does.
+    [[nodiscard]] bool action(const char* label) const { return SKYMOD_HAS(host_, action) ? host_->action(label) : button(label); }
+    // The night sky over everything, `amount` from 0 to 1. Call it in each draw while it should be there.
+    void veil(float amount, const char* title = nullptr, const char* subtitle = nullptr) const {
+        if (SKYMOD_HAS(host_, veil)) host_->veil(amount, title, subtitle);
+    }
+
+    // A page of a rail: its name and the icon above it (see skymod.h for the names the loader knows).
+    struct page {
+        const char* name;
+        const char* icon = nullptr;
+    };
+    // Pages down the left of the window and the chosen one beside them, drawn by
+    // `content`. Returns whether `index` changed. An older loader shows tabs above it.
+    template <typename Content>
+    bool rail(std::int32_t& index, std::span<const page> pages, Content&& content) const {
+        std::vector<const char*> names;
+        std::vector<const char*> icons;
+        names.reserve(pages.size());
+        icons.reserve(pages.size());
+        for (const page& each : pages) {
+            names.push_back(each.name);
+            icons.push_back(each.icon);
+        }
+        if (!SKYMOD_HAS(host_, rail)) {
+            const bool changed = tabs(index, names);
+            std::forward<Content>(content)();
+            return changed;
+        }
+        // The loader is C: an exception must not pass through it, so it waits on this side.
+        struct call {
+            Content* content;
+            std::exception_ptr problem;
+        } drawn{&content, nullptr};
+        const bool changed = host_->rail(
+            &index, names.data(), icons.data(), static_cast<std::int32_t>(names.size()),
+            [](void* context) {
+                auto& self = *static_cast<call*>(context);
+                try {
+                    (*self.content)();
+                } catch (...) {
+                    self.problem = std::current_exception();
+                }
+            },
+            &drawn);
+        if (drawn.problem) std::rethrow_exception(drawn.problem);
+        return changed;
+    }
+    // A switch as a tile of light.
+    struct tile {
+        const char* name;
+        const char* icon = nullptr;
+        std::uint32_t color = 0x3480F0;  // 0xRRGGBB
+        const char* help = nullptr;
+    };
+    // Tiles of light, three in a row; `on` is as long as `tiles`. Returns which one
+    // the user switched. An older loader shows toggles.
+    std::optional<std::size_t> tiles(const char* label, std::span<const tile> tiles, std::span<bool> on) const {
+        const std::size_t count = std::min(tiles.size(), on.size());
+        if (!SKYMOD_HAS(host_, tiles)) {
+            std::optional<std::size_t> switched;
+            for (std::size_t index = 0; index < count; ++index) {
+                bool value = on[index];
+                if (toggle(tiles[index].name, value, tiles[index].help)) switched = index;
+                on[index] = value;
+            }
+            return switched;
+        }
+        std::vector<const char*> names;
+        std::vector<const char*> icons;
+        std::vector<std::uint32_t> colors;
+        std::vector<const char*> helps;
+        for (std::size_t index = 0; index < count; ++index) {
+            names.push_back(tiles[index].name);
+            icons.push_back(tiles[index].icon);
+            colors.push_back(tiles[index].color);
+            helps.push_back(tiles[index].help);
+        }
+        const std::int32_t switched = host_->tiles(label, on.data(), names.data(), icons.data(), colors.data(), helps.data(),
+                                                   static_cast<std::int32_t>(count));
+        if (switched < 0) return std::nullopt;
+        return static_cast<std::size_t>(switched);
+    }
+
+    // How the user has turned a 3D view; keep one while the view is shown.
+    using view = skymod_view;
+    // A picture you draw yourself with OpenGL ES 3, for something to look at
+    // from all sides: render into `texture` at view.width by view.height
+    // pixels while draw runs, then show it here, full width and `height` dp
+    // tall (0: square). Colours are taken as multiplied by alpha already, and
+    // view.revision goes up by one with each new picture. Put back the
+    // framebuffer and state you found. Dragging turns view.yaw and
+    // view.pitch; + and - change view.zoom. Returns whether it is touched. An
+    // older loader shows a line saying it needs a newer one.
+    bool view3d(const char* label, std::uint32_t texture, view& turned, float height = 0) const {
+        if (!SKYMOD_HAS(host_, view3d)) {
+            text(std::string{"This view needs a newer Winglight."});
+            return false;
+        }
+        return host_->view3d(label, texture, height, &turned);
+    }
+
+    // A colour of Dear ImGui's look (SKYMOD_COLOR_..., see skymod.h) for what you
+    // draw next, as 0xRRGGBB and `alpha` from 0 to 1, until pop_color. Whatever is
+    // left at the end of draw is taken back for you. The loader's own controls
+    // (toggle, pills, tiles and the like) keep their light. An older loader
+    // ignores it.
+    //     ui.push_color(SKYMOD_COLOR_BUTTON, 0xC03030);
+    //     if (ui.button("Stop")) stop();
+    //     ui.pop_color();
+    void push_color(skymod_style_color which, std::uint32_t color, float alpha = 1.0F) const {
+        if (SKYMOD_HAS(host_, push_style_color)) host_->push_style_color(which, color, alpha);
+    }
+    void pop_color(std::int32_t count = 1) const {
+        if (SKYMOD_HAS(host_, pop_style_color)) host_->pop_style_color(count);
+    }
+    // A size of ImGui's look (SKYMOD_STYLE_...), in dp, until pop_style. Give
+    // both values to those that take two, such as SKYMOD_STYLE_FRAME_PADDING.
+    void push_style(skymod_style_var which, float value, float second = 0) const {
+        if (SKYMOD_HAS(host_, push_style_var)) host_->push_style_var(which, value, second);
+    }
+    void pop_style(std::int32_t count = 1) const {
+        if (SKYMOD_HAS(host_, pop_style_var)) host_->pop_style_var(count);
+    }
+    // The same for only what `content` draws:
+    //     ui.with_color(SKYMOD_COLOR_TEXT, 0xFFD060, [&] { ui.text("Gold"); });
+    template <typename Content>
+    void with_color(skymod_style_color which, std::uint32_t color, Content&& content) const {
+        push_color(which, color);
+        const taker back{*this, 1, 0};
+        std::forward<Content>(content)();
+    }
+    template <typename Content>
+    void with_style(skymod_style_var which, float value, float second, Content&& content) const {
+        push_style(which, value, second);
+        const taker back{*this, 0, 1};
+        std::forward<Content>(content)();
+    }
+
+    // Which OpenGL context draw runs in. When it changes, names made before
+    // are gone: forget them without deleting them. 0 from an older loader.
+    [[nodiscard]] std::uint32_t graphics_generation() const {
+        return SKYMOD_HAS(host_, graphics_generation) ? host_->graphics_generation() : 0;
+    }
+
 private:
     struct closer {
         const ui& drawn;
@@ -469,6 +676,15 @@ private:
         const ui& drawn;
         bool before;
         ~switcher() { drawn.set_disabled(before); }
+    };
+    struct taker {
+        const ui& drawn;
+        std::int32_t colors;
+        std::int32_t styles;
+        ~taker() {
+            if (colors > 0) drawn.pop_color(colors);
+            if (styles > 0) drawn.pop_style(styles);
+        }
     };
     void set_disabled(bool value) const {
         disabled_ = value;

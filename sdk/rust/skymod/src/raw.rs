@@ -31,6 +31,29 @@ pub struct Target {
 /// `skymod_lua_done`.
 pub type LuaDone = unsafe extern "C" fn(*mut c_void, bool, *const c_char);
 
+/// `skymod_screen_style`.
+#[repr(C)]
+pub struct ScreenStyle {
+    pub name: *const c_char,
+    pub group: *const c_char,
+    pub description: *const c_char,
+    pub color: u32,
+}
+
+/// `skymod_view`: how the user has turned a 3D view.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct View {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub zoom: f32,
+    pub spin: f32,
+    pub width: i32,
+    pub height: i32,
+    /// Yours: add one with each new picture, so the menu shows it.
+    pub revision: u32,
+}
+
 #[repr(C)]
 pub struct Host {
     pub struct_size: u32,
@@ -78,6 +101,51 @@ pub struct Host {
     /// These two came together. Only there if `struct_size` says so.
     pub set_disabled: unsafe extern "C" fn(bool),
     pub text_colored: unsafe extern "C" fn(*const c_char, u32),
+
+    /// These came with version 0.2 of the app. Only there if `struct_size` says so.
+    pub section: unsafe extern "C" fn(*const c_char),
+    pub pills: unsafe extern "C" fn(*const c_char, *mut i32, *const *const c_char, i32) -> bool,
+    pub swatches: unsafe extern "C" fn(*const c_char, *mut i32, *const *const c_char, *const u32, i32) -> bool,
+    pub action: unsafe extern "C" fn(*const c_char) -> bool,
+    pub veil: unsafe extern "C" fn(f32, *const c_char, *const c_char),
+    pub screen_styles: unsafe extern "C" fn(*mut *const ScreenStyle) -> i32,
+    pub set_screen_style: unsafe extern "C" fn(*mut Myself, i32, f32) -> Status,
+    pub rail: unsafe extern "C" fn(
+        *mut i32,
+        *const *const c_char,
+        *const *const c_char,
+        i32,
+        unsafe extern "C" fn(*mut c_void),
+        *mut c_void,
+    ) -> bool,
+    pub tiles: unsafe extern "C" fn(
+        *const c_char,
+        *mut bool,
+        *const *const c_char,
+        *const *const c_char,
+        *const u32,
+        *const *const c_char,
+        i32,
+    ) -> i32,
+    pub view3d: unsafe extern "C" fn(*const c_char, u32, f32, *mut View) -> bool,
+    pub graphics_generation: unsafe extern "C" fn() -> u32,
+
+    /// These came after version 0.2.0 of the app. Only there if `struct_size` says so.
+    pub use_winglight_style: unsafe extern "C" fn(*mut Myself, bool),
+    pub push_style_color: unsafe extern "C" fn(i32, u32, f32),
+    pub pop_style_color: unsafe extern "C" fn(i32),
+    pub push_style_var: unsafe extern "C" fn(i32, f32, f32),
+    pub pop_style_var: unsafe extern "C" fn(i32),
+
+    /// This came after version 0.3.0 of the app. Only there if `struct_size` says so.
+    pub cards: unsafe extern "C" fn(
+        *const c_char,
+        *mut i32,
+        *const *const c_char,
+        *const *const c_char,
+        *const u32,
+        i32,
+    ) -> bool,
 }
 
 #[repr(C)]
