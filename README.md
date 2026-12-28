@@ -44,7 +44,7 @@ You can install the NDK with Android Studio (SDK Manager → SDK Tools → NDK) 
 sdkmanager --install "ndk;28.2.13676358"
 ```
 
-The folder `sdk` is a copy of the Winglight SDK (from Winglight commit `9ba16c0`), so you don't need the Winglight
+The folder `sdk` is a copy of the Winglight SDK (from Winglight 0.5.1), so you don't need the Winglight
 project itself. To use a newer SDK, replace the folder with a newer copy.
 
 ## Build
